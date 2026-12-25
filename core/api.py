@@ -17,6 +17,13 @@ class GeetestAPIMixin:
         """去除 api_base_url 末尾的斜杠，避免拼接时出现双斜杠"""
         return (self.api_base_url or "").rstrip("/")
 
+    async def _backend_identifier(self, namespace: str, value) -> str:
+        """Keep numeric IDs intact and persistently map non-numeric platform IDs."""
+        identifier = str(value)
+        if identifier.isascii() and identifier.isdigit():
+            return identifier
+        return await self.db.get_or_create_numeric_id(namespace, identifier)
+
     async def _create_geetest_verify(self, gid: int, uid: str) -> str:
         """调用极验 API 生成验证链接，返回完整可用的验证 URL"""
         if not self.api_key:
@@ -30,12 +37,11 @@ class GeetestAPIMixin:
             "Content-Type": "application/json",
             "User-Agent": f"AstrBot/v{ASTRBOT_VERSION} group_geetest_verify/v{PLUGIN_VERSION}"
         }
-        data = {
-            "group_id": str(gid),
-            "user_id": uid
-        }
-
         try:
+            data = {
+                "group_id": await self._backend_identifier("group", gid),
+                "user_id": await self._backend_identifier("user", uid),
+            }
             async with self.session.post(url, json=data, headers=headers) as response:
                 if response.status == 200:
                     result = await response.json()
@@ -86,13 +92,12 @@ class GeetestAPIMixin:
             "Content-Type": "application/json",
             "User-Agent": f"AstrBot/v{ASTRBOT_VERSION} group_geetest_verify/v{PLUGIN_VERSION}"
         }
-        data = {
-            "group_id": str(gid),
-            "user_id": uid,
-            "code": code
-        }
-
         try:
+            data = {
+                "group_id": await self._backend_identifier("group", gid),
+                "user_id": await self._backend_identifier("user", uid),
+                "code": code,
+            }
             async with self.session.post(url, json=data, headers=headers) as response:
                 if response.status == 200:
                     result = await response.json()

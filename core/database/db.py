@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 import time
 from pathlib import Path
 from typing import Optional
@@ -15,6 +16,7 @@ class VerifyStateDB:
         self._cache: dict = {}
         self._initialized = False
         self._init_lock = asyncio.Lock()
+        self._id_mapping_lock = asyncio.Lock()
 
     async def init(self):
         async with self._init_lock:
@@ -38,6 +40,14 @@ class VerifyStateDB:
                     created_at REAL
                 );
             """)
+            await self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS numeric_id_mappings (
+                    namespace TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    numeric_id TEXT NOT NULL UNIQUE,
+                    PRIMARY KEY (namespace, source_id)
+                );
+            """)
             await self._conn.commit()
 
             async with self._conn.execute("SELECT * FROM verify_states;") as cur:
@@ -55,6 +65,42 @@ class VerifyStateDB:
 
             self._initialized = True
             logger.info(f"[Geetest Verify] 初始化验证状态数据库 ({len(self._cache)} 个状态)")
+
+    async def get_or_create_numeric_id(self, namespace: str, source_id: str) -> str:
+        if not self._conn:
+            raise RuntimeError("VerifyStateDB not initialized")
+
+        namespace = str(namespace)
+        source_id = str(source_id)
+        if not namespace or not source_id:
+            raise ValueError("namespace and source_id must not be empty")
+
+        async with self._id_mapping_lock:
+            async with self._conn.execute(
+                "SELECT numeric_id FROM numeric_id_mappings WHERE namespace = ? AND source_id = ?",
+                (namespace, source_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if row:
+                return row["numeric_id"]
+
+            for _ in range(32):
+                numeric_id = f"9{secrets.randbelow(10 ** 63):063d}"
+                await self._conn.execute(
+                    "INSERT OR IGNORE INTO numeric_id_mappings(namespace, source_id, numeric_id) VALUES (?, ?, ?)",
+                    (namespace, source_id, numeric_id),
+                )
+                await self._conn.commit()
+
+                async with self._conn.execute(
+                    "SELECT numeric_id FROM numeric_id_mappings WHERE namespace = ? AND source_id = ?",
+                    (namespace, source_id),
+                ) as cur:
+                    row = await cur.fetchone()
+                if row:
+                    return row["numeric_id"]
+
+        raise RuntimeError("Unable to allocate a unique numeric ID")
 
     async def _save_to_db(self, state_key: str, data: dict):
         if not self._conn:

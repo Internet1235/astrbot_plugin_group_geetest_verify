@@ -1,13 +1,22 @@
 import asyncio
 import random
 import logging
+import secrets
 from typing import Tuple
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
 
 class VerifyMixin:
     """验证流程相关方法：数学题生成、验证流程启动、超时踢出、等级查询、权限检查"""
+
+    @staticmethod
+    def _math_choices(answer: int) -> list[int]:
+        choices = random.sample([value for value in range(101) if value != answer], 3)
+        choices.append(answer)
+        random.shuffle(choices)
+        return choices
 
     def _generate_math_problem(self) -> Tuple[str, int]:
         """生成一个100以内的加减法问题"""
@@ -25,7 +34,7 @@ class VerifyMixin:
             question = f"{num1} - {num2} = ?"
             return question, answer
 
-    async def _start_verification_process(self, event, uid: str, gid: int, question: str = None, answer: int = None, is_new_member: bool = True, group_config: dict = None):
+    async def _start_verification_process(self, event, uid: str, gid: int | str, question: str = None, answer: int = None, is_new_member: bool = True, group_config: dict = None):
         """为用户启动或重启验证流程。question/answer 仅在数学题模式下使用，若未提供则自动生成。"""
         state_key = f"{gid}:{uid}"
 
@@ -72,6 +81,9 @@ class VerifyMixin:
                 verify_url = await self._create_geetest_verify(gid, uid)
                 if verify_url:
                     await self.db.update_field(state_key, "verify_method", "geetest")
+                    qq_markdown = self._get_platform(event) == 'qq_official'
+                    if qq_markdown:
+                        verify_url = f'[点击此处进行验证]({verify_url})'
                     if is_new_member:
                         prompt_message = self.geetest_new_member_prompt.format(at_user=at_user, timeout=timeout_minutes, url=verify_url)
                     else:
@@ -79,7 +91,7 @@ class VerifyMixin:
                         wrong_count = current_state.get("wrong_count", 0)
                         remaining_attempts = group_config["max_wrong_answers"] - wrong_count
                         prompt_message = self.geetest_wrong_code_prompt.format(at_user=at_user, url=verify_url, remaining=remaining_attempts)
-                    await self._send_group_message(event, gid, prompt_message)
+                    await self._send_group_message(event, gid, prompt_message, qq_markdown=qq_markdown)
                     logger.info(f"[Geetest Verify] 用户 {uid} 在群 {gid} 已发送极验验证链接")
                     return
             except Exception as e:
@@ -102,9 +114,75 @@ class VerifyMixin:
             remaining_attempts = group_config["max_wrong_answers"] - wrong_count
             prompt_message = self.wrong_answer_prompt.format(at_user=at_user, question=question, remaining=remaining_attempts)
 
-        await self._send_group_message(event, gid, prompt_message)
+        if self._get_platform(event) == "qq_official":
+            choices = self._math_choices(answer)
+            current_state = self.db.get_cached(state_key) or {}
+            current_state["qq_choices"] = {
+                f"gv:{random.getrandbits(64):016x}": choice for choice in choices
+            }
+            await self.db.set(state_key, current_state)
+            await self._send_qq_math_keyboard(event, gid, prompt_message, current_state["qq_choices"], uid=uid)
+        else:
+            await self._send_group_message(event, gid, prompt_message)
 
-    async def _timeout_kick(self, uid: str, gid: int, timeout: int = None, event = None):
+    async def _send_qq_math_keyboard(self, event, gid, message: str, choices: dict[str, int], *, uid):
+        client = self.context.get_platform("qq_official").get_client()
+        raw = event.message_obj.raw_message
+        value = self._get_raw_value
+        data = value(raw, 'd') or raw
+        msg_id = value(data, 'id') if value(data, 'author') else None
+        if not uid:
+            raise ValueError('QQ 数学按钮缺少目标成员 OpenID')
+        event_id = (value(raw, 'event_id') or value(raw, '_event_id') or
+                    value(data, '_event_id') or value(data, 'event_id'))
+        buttons = [
+            {
+                "id": f"answer-{index}",
+                "render_data": {"label": str(answer), "visited_label": str(answer), "style": 1},
+                "action": {
+                    "type": 1,
+                    "permission": {"type": 0, "specify_user_ids": [str(uid)]},
+                    "data": token,
+                    "unsupport_tips": "请更新 QQ 客户端后点击按钮作答",
+                },
+            }
+            for index, (token, answer) in enumerate(choices.items())
+        ]
+        keyboard = {"content": {"rows": [{"buttons": buttons}]}}
+        payload = {
+            'msg_type': 2, 'markdown': {'content': message}, 'keyboard': keyboard,
+            'msg_seq': secrets.randbelow(9999) + 1,
+        }
+        if msg_id:
+            payload['msg_id'] = str(msg_id)
+        elif event_id:
+            payload['event_id'] = str(event_id)
+        http = getattr(client.api, '_http', None)
+        if not hasattr(http, 'check_session') or not hasattr(http, 'is_sandbox'):
+            await client.api.post_group_message(group_openid=str(gid), **payload)
+            return
+        await http.check_session()
+        host = 'sandbox.api.bot.qq.com' if http.is_sandbox else 'api.bot.qq.com'
+        url = f'https://{host}/v2/groups/{quote(str(gid), safe="")}/messages'
+        async with http._session.request(
+            method='POST', url=url, headers=http._headers, json=payload,
+            timeout=10, allow_redirects=False,
+        ) as response:
+            if 200 <= response.status < 300:
+                return
+            try:
+                error = await response.json(content_type=None)
+            except ValueError:
+                error = {}
+            code = error.get('code') if isinstance(error, dict) else None
+            logger.warning('[Geetest Verify] QQ 数学卡片 HTTP %s，业务码=%s', response.status, code)
+            if response.status != 400:
+                raise RuntimeError(f'QQ 数学卡片发送失败 HTTP {response.status}')
+        await client.api.post_group_message(
+            group_openid=str(gid), msg_type=2, markdown=payload['markdown'], keyboard=keyboard
+        )
+
+    async def _timeout_kick(self, uid: str, gid: int | str, timeout: int = None, event = None):
         """处理超时踢出的协程"""
         group_config = self._get_group_config(gid)
 
@@ -136,6 +214,8 @@ class VerifyMixin:
                         await platform_client.api.call_action("send_group_msg", group_id=gid, message=message)
                     else:
                         await platform_client.call_action("send_group_msg", group_id=gid, message=message)
+                elif platform == "qq_official":
+                    await self._send_group_message(event, gid, message)
                 else:
                     if hasattr(platform_client, "call_action"):
                         await platform_client.call_action("send_message", chat_id=gid, text=message, parse_mode="Markdown")
@@ -150,7 +230,7 @@ class VerifyMixin:
 
                 state_key = f"{gid}:{uid}"
                 if self.db.contains(state_key):
-                    at_user = f"[CQ:at,qq={uid}]" if platform == "aiocqhttp" else f"[用户](tg://user?id={uid})"
+                    at_user = self._format_user_mention(event, uid) if event else f"[CQ:at,qq={uid}]"
 
                     current_state = self.db.get_cached(state_key) or {}
                     verify_method = current_state.get("verify_method", "geetest")
@@ -189,7 +269,7 @@ class VerifyMixin:
             if not self.db.contains(state_key):
                 return
 
-            at_user = f"[CQ:at,qq={uid}]" if platform == "aiocqhttp" else f"[用户](tg://user?id={uid})"
+            at_user = self._format_user_mention(event, uid) if event else f"[CQ:at,qq={uid}]"
 
             kick_delay = group_config.get("kick_delay", self.kick_delay)
 

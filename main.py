@@ -14,6 +14,7 @@ from .config.config import ConfigMixin
 from .core.permissions import should_check_bot_group_role
 from .core.version import PLUGIN_VERSION_TAG
 from .platform.platform import PlatformMixin
+from .platform.qq_member_events import QQMemberEvents
 from .core.verifier import VerifyMixin
 from .web import WebController
 
@@ -34,6 +35,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
         db_path = self._data_dir / "verify_states.db"
         self.db = VerifyStateDB(db_path)
         self._tasks: Dict[str, asyncio.Task] = {}
+        self.qq_members = QQMemberEvents(self)
 
         self.session = aiohttp.ClientSession()
 
@@ -55,6 +57,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
         await self.db.init()
         await self.db.cleanup_expired(max_age_seconds=86400)
         await self._sync_config_to_db()
+        self.qq_members.start()
 
         logger.info("[Geetest Verify] 插件初始化完成")
         logger.info("[Geetest Verify] 全局配置：")
@@ -68,6 +71,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
     async def terminate(self):
         """可选择实现异步的插件销毁方法，当插件被卸载/停用时会调用。"""
         logger.info("[Geetest Verify] 插件正在卸载...")
+        await self.qq_members.close()
 
         cancelled_count = 0
         for task in self._tasks.values():
@@ -86,6 +90,11 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
 
         logger.info("[Geetest Verify] 插件已成功卸载")
 
+    @filter.on_platform_loaded()
+    async def on_platform_loaded(self):
+        await self.qq_members.patch_platforms_once()
+        self.qq_members.start()
+
     async def cleanup(self):
         """清理资源，关闭 aiohttp session"""
         if hasattr(self, 'session') and not self.session.closed:
@@ -96,7 +105,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
     async def handle_event(self, event: AstrMessageEvent):
         """处理进群退群事件和监听验证码"""
         platform = event.get_platform_name()
-        if platform not in ["aiocqhttp", "telegram"]:
+        if platform not in ["aiocqhttp", "telegram", "qq_official"]:
             return
 
         raw = event.message_obj.raw_message
@@ -129,6 +138,15 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
                 await self._process_verification_message(event)
             else:
                 logger.info("[Geetest Verify] 未识别的 Telegram 事件类型")
+        elif platform == "qq_official":
+            kind = self._get_raw_value(raw, "t")
+            data = self._get_raw_value(raw, "d") or raw
+            if kind == "GROUP_MEMBER_ADD":
+                await self._process_new_member(event)
+            elif kind == "GROUP_MEMBER_REMOVE":
+                await self._process_member_decrease(event)
+            elif self._get_raw_value(data, "author"):
+                await self._process_verification_message(event)
         elif platform == "aiocqhttp":
             post_type = self._get_raw_value(raw, "post_type")
             if post_type == "notice":
@@ -168,6 +186,10 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
                 user = self._get_raw_value(new_member, "user") or {}
                 if user:
                     users = [user]
+        elif platform == "qq_official":
+            member = self._get_raw_value(self._get_raw_value(raw, "d") or raw, "member_openid")
+            if member:
+                users = [{"id": member}]
         else:
             user_id = self._get_raw_value(raw, "user_id")
             if user_id:
@@ -243,8 +265,18 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
     async def _process_verification_message(self, event: AstrMessageEvent):
         """处理群消息以进行验证"""
         platform = self._get_platform(event)
-        uid = str(event.get_sender_id())
         raw = event.message_obj.raw_message
+        if platform == "qq_official":
+            data = self._get_raw_value(raw, "d") or raw
+            author = self._get_raw_value(data, "author") or {}
+            sender_id = self._get_raw_value(author, "member_openid")
+            if not sender_id:
+                sender_id = event.get_sender_id()
+        else:
+            sender_id = event.get_sender_id()
+        if not sender_id:
+            return
+        uid = str(sender_id)
 
         gid = self._get_group_id(platform, raw)
         if gid is None:
@@ -267,6 +299,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
         verify_method = state.get("verify_method", "geetest")
 
         is_verification_answer = False
+        user_answer = None
 
         if verify_method == "geetest":
             # 匹配独立的6位字母数字验证码，避免匹配到长字符串的子串
@@ -279,15 +312,14 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
                 if match:
                     user_answer = int(match.group(1))
                     correct_answer = state.get("answer")
-                    if user_answer == correct_answer:
-                        is_verification_answer = True
+                    is_verification_answer = True
             except (ValueError, TypeError):
                 pass
 
         if not is_verification_answer:
-            if group_config.get("recall_unverified_messages", False):
+            if group_config.get("recall_unverified_messages", False) and platform != "qq_official":
                 try:
-                    message_id = raw.get("message_id")
+                    message_id = self._get_raw_value(raw, "message_id")
                     if message_id:
                         await event.bot.api.call_action("delete_msg", message_id=message_id)
                         logger.info(f"已撤回未验证用户 {uid} 在群 {gid} 的消息")
@@ -468,6 +500,10 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
             left_member = self._get_raw_value(raw, "left_chat_member") or {}
             user = self._get_raw_value(left_member, "user") or {}
             uid = str(self._get_raw_value(user, "id"))
+        elif platform == "qq_official":
+            uid = self._get_raw_value(self._get_raw_value(raw, "d") or raw, "member_openid")
+            if not uid:
+                return
         else:
             uid = str(self._get_raw_value(raw, "user_id"))
 
@@ -484,6 +520,42 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
         self._tasks.pop(state_key, None)
 
         logger.info(f"[Geetest Verify] 用户 {uid} 已离开群 {gid}，清除验证状态")
+
+    def _get_mentioned_user_id(self, event, raw) -> str | None:
+        """从平台消息链中获取被提及用户 ID。"""
+        platform = self._get_platform(event)
+        if platform == "qq_official":
+            message = self._get_raw_value(event.message_obj, "message") or []
+            segments = self._get_raw_value(message, "chain") or message
+            for segment in segments:
+                target_id = self._get_raw_value(segment, "qq")
+                if not target_id:
+                    data = self._get_raw_value(segment, "data") or {}
+                    target_id = self._get_raw_value(data, "qq")
+                if target_id and str(target_id) != "all":
+                    return str(target_id)
+
+            mentions = self._get_raw_value(raw, "mentions") or []
+            raw_data = self._get_raw_value(raw, "raw_data") or {}
+            if not mentions:
+                mentions = self._get_raw_value(raw_data, "mentions") or []
+            for mention in mentions:
+                target_id = (
+                    self._get_raw_value(mention, "member_openid")
+                    or self._get_raw_value(mention, "id")
+                )
+                if target_id:
+                    return str(target_id)
+            return None
+
+        message = self._get_raw_value(raw, "message") or []
+        for segment in message:
+            if self._get_raw_value(segment, "type") == "at":
+                data = self._get_raw_value(segment, "data") or {}
+                target_id = self._get_raw_value(data, "qq")
+                if target_id:
+                    return str(target_id)
+        return None
 
     @filter.command("重新验证")
     async def reverify_command(self, event: AstrMessageEvent):
@@ -574,12 +646,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
                         logger.info(f"[Geetest Verify] 从 message_str 中提取到 username: {username}")
                         logger.warning("[Geetest Verify] Telegram Bot API 不支持通过 username 直接获取 user_id，请使用回复功能")
         else:
-            message = self._get_raw_value(raw, "message") or []
-            for seg in message:
-                if self._get_raw_value(seg, "type") == "at":
-                    data = self._get_raw_value(seg, "data") or {}
-                    target_uid = str(self._get_raw_value(data, "qq"))
-                    break
+            target_uid = self._get_mentioned_user_id(event, raw)
 
         logger.info(f"[Geetest Verify] 目标用户 ID: {target_uid}")
 
@@ -678,12 +745,7 @@ class GroupGeetestVerifyPlugin(ConfigMixin, PlatformMixin, VerifyMixin, Star):
                         except Exception as e:
                             logger.warning(f"[Geetest Verify] 从 Telegram API 获取用户信息失败: {e}")
         else:
-            message = self._get_raw_value(raw, "message") or []
-            for seg in message:
-                if self._get_raw_value(seg, "type") == "at":
-                    data = self._get_raw_value(seg, "data") or {}
-                    target_uid = str(self._get_raw_value(data, "qq"))
-                    break
+            target_uid = self._get_mentioned_user_id(event, raw)
 
         if not target_uid:
             if platform == "telegram":

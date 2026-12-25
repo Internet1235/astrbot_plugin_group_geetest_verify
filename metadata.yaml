@@ -4,7 +4,8 @@ desc: QQ群群聊入群网页验证插件，使用极验Geetest V4实现入群�
 version: v1.3.4 # 插件版本号。
 author: 香草味的纳西妲喵（VanillaNahida） # 作者
 repo: https://github.com/VanillaNahida/astrbot_plugin_group_geetest_verify # 插件的仓库地址
-support_platforms: # 仅支持 aiocqhttp 平台
+support_platforms:
  - aiocqhttp
+ - qq_official
  - telegram 
 astrbot_version: ">=4.24.2" # 适配的 AstrBot 版本范围

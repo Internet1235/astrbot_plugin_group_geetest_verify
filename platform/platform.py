@@ -30,7 +30,7 @@ class PlatformMixin(GeetestAPIMixin):
             except Exception:
                 return {}
 
-    async def _is_current_bot_group_admin(self, event, gid: int):
+    async def _is_current_bot_group_admin(self, event, gid: int | str):
         """检查当前事件绑定的 QQ 机器人是否为群管理员。"""
         try:
             role = await query_current_bot_group_role(event, gid, self._get_raw_value)
@@ -58,8 +58,11 @@ class PlatformMixin(GeetestAPIMixin):
             )
         return allowed
 
-    def _get_group_id(self, platform: str, raw) -> int:
+    def _get_group_id(self, platform: str, raw) -> int | str | None:
         """安全地获取群组 ID"""
+        if platform == "qq_official":
+            data = self._get_raw_value(raw, "d") or raw
+            return self._get_raw_value(data, "group_openid") or None
         if platform == "telegram":
             chat = self._get_raw_value(raw, "chat") or {}
             if chat:
@@ -102,6 +105,8 @@ class PlatformMixin(GeetestAPIMixin):
     def _format_user_mention(self, event, uid: str) -> str:
         """根据平台格式化用户提及"""
         platform = self._get_platform(event)
+        if platform == "qq_official":
+            return f'<qqbot-at-user id="{uid}" />'
         if platform == "telegram":
             raw = event.message_obj.raw_message
             new_member = self._get_raw_value(raw, "new_chat_member") or {}
@@ -115,10 +120,9 @@ class PlatformMixin(GeetestAPIMixin):
                 return f"[{first_name}](tg://user?id={uid})"
             else:
                 return f"[用户](tg://user?id={uid})"
-        else:
-            return f"[CQ:at,qq={uid}]"
+        return f"[CQ:at,qq={uid}]"
 
-    async def _send_group_message(self, event, gid: int, message: str):
+    async def _send_group_message(self, event, gid: int | str, message: str, *, qq_markdown: bool = False):
         """根据平台发送群消息。如果 message 为空则不发送。"""
         if not message:
             return
@@ -131,6 +135,15 @@ class PlatformMixin(GeetestAPIMixin):
                     await platform_client.call_action("send_message", chat_id=gid, text=message, parse_mode="Markdown")
                 else:
                     await platform_client.send_message(chat_id=gid, text=message, parse_mode="Markdown")
+            elif platform == "qq_official":
+                if qq_markdown or '<qqbot-at-user id="' in message:
+                    await platform_client.api.post_group_message(
+                        group_openid=str(gid), msg_type=2, markdown={"content": message}
+                    )
+                    return
+                await platform_client.api.post_group_message(
+                    group_openid=str(gid), msg_type=0, content=message
+                )
             else:
                 if hasattr(platform_client, "api"):
                     await platform_client.api.call_action("send_group_msg", group_id=gid, message=message)
@@ -151,7 +164,7 @@ class PlatformMixin(GeetestAPIMixin):
         logger.info(f"[Geetest Verify] 解析相对路径图片: {image_path} -> {resolved}")
         return resolved
 
-    async def _send_group_message_with_image(self, event, gid: int, text: str, image_path: str = None):
+    async def _send_group_message_with_image(self, event, gid: int | str, text: str, image_path: str = None):
         """发送群消息，附带图片。如果 text 和 image_path 都为空则不发送。"""
         if not text and not image_path:
             return
@@ -171,6 +184,22 @@ class PlatformMixin(GeetestAPIMixin):
                     await platform_client.call_action("send_photo", chat_id=gid, photo=resolved_path, caption=text)
                 else:
                     await platform_client.send_photo(chat_id=gid, photo=resolved_path, caption=text)
+            elif platform == "qq_official":
+                if not resolved_path.lower().startswith(("http://", "https://")):
+                    logger.warning("[Geetest Verify] QQ 官方群图片需使用可公开访问的 URL，本次仅发送文字")
+                    return await self._send_group_message(event, gid, text)
+                media = await platform_client.api.post_group_file(
+                    group_openid=str(gid), file_type=1, url=resolved_path
+                )
+                file_info = self._get_raw_value(media, "file_info")
+                if not file_info:
+                    return await self._send_group_message(event, gid, text)
+                await platform_client.api.post_group_message(
+                    group_openid=str(gid),
+                    msg_type=7,
+                    content=text or None,
+                    media={"file_info": file_info},
+                )
             else:
                 message_with_image = f"{text}\n[CQ:image,file={resolved_path}]"
                 if hasattr(platform_client, "api"):
@@ -181,7 +210,7 @@ class PlatformMixin(GeetestAPIMixin):
             logger.error(f"[Geetest Verify] 发送带图片消息失败: {e}")
             await self._send_group_message(event, gid, text)
 
-    async def _kick_member(self, event, gid: int, uid: str):
+    async def _kick_member(self, event, gid: int | str, uid: str):
         """根据平台踢出成员"""
         platform = self._get_platform(event)
         platform_client = self.context.get_platform(platform).get_client()
@@ -191,6 +220,18 @@ class PlatformMixin(GeetestAPIMixin):
                 await platform_client.call_action("kickChatMember", chat_id=gid, user_id=int(uid))
             else:
                 await platform_client.kick_chat_member(chat_id=gid, user_id=int(uid))
+        elif platform == "qq_official":
+            from botpy.http import Route
+
+            http = getattr(getattr(platform_client, "api", None), "_http", None)
+            if http is None:
+                raise RuntimeError("QQ 官方机器人 HTTP 客户端不可用")
+            route = Route(
+                "POST",
+                "/v2/groups/{group_openid}/batch_remove_members",
+                group_openid=str(gid),
+            )
+            await http.request(route, json={"member_openids": [str(uid)]})
         else:
             if hasattr(platform_client, "api"):
                 await platform_client.api.call_action("set_group_kick", group_id=gid, user_id=int(uid), reject_add_request=False)

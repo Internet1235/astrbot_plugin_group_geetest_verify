@@ -183,9 +183,9 @@
         "hint": "适用于大多数群的标准配置",
         "items": {
           "group_id": {
-            "description": "群号",
-            "type": "int",
-            "hint": "要配置的群号"
+            "description": "群号或群 OpenID",
+            "type": "string",
+            "hint": "要配置的群号或 QQ 官方机器人的群 OpenID"
           },
           "enabled": {
             "description": "启用验证",

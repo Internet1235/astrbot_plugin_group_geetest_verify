@@ -145,7 +145,7 @@ class ConfigMixin:
         except Exception as e:
             logger.error(f"[Geetest Verify] 更新配置失败: {e}")
 
-    def _update_group_config(self, gid: int, **kwargs):
+    def _update_group_config(self, gid: int | str, **kwargs):
         """更新群级别配置"""
         # 查找群级别配置
         group_config = None
@@ -215,7 +215,7 @@ class ConfigMixin:
         # 保存配置
         self._save_config()
 
-    def _get_group_config(self, gid: int) -> dict:
+    def _get_group_config(self, gid: int | str) -> dict:
         """获取特定群的配置，如果没有群级别配置则返回默认配置"""
         for group_config in self.group_configs:
             if str(group_config.get("group_id")) == str(gid):
@@ -258,10 +258,7 @@ class ConfigMixin:
                 continue
             parts = key.split(":")
             if len(parts) == 2:
-                try:
-                    gid = int(parts[0])
-                except (ValueError, TypeError):
-                    continue
+                gid = parts[0]
                 group_config = self._get_group_config(gid)
                 await self.db.update_field(key, "max_wrong_answers", group_config["max_wrong_answers"])
                 updated += 1
